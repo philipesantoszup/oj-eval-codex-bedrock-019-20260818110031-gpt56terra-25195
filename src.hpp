@@ -6,48 +6,86 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
                Rater &rater, GpuSimulator &gpu_sim,
                MatrixMemoryAllocator matrix_memory_allocator) {
   assert(keys.size() == values.size());
+
+  // Keep the growing K and V matrices in HBM.  Moving either of these
+  // persistent matrices into SRAM would destroy its HBM copy, so each round
+  // works on a temporary HBM copy instead.
+  Matrix *all_keys = nullptr;
+  Matrix *all_values = nullptr;
   for (size_t i = 0; i < keys.size(); ++i) {
     auto current_query = rater.GetNextQuery();
-    /*
-     * Implement your calculation logic here.
-     * You can use the GpuSimulator instance to perform matrix operations.
-     * For example:
-     * gpu_sim.MoveMatrixToGpuHbm(keys[i]);
-     * When your need a new matrix, to avoid memory leak, you should use
-     * Matrix* new_matrix =
-     * matrix_memory_allocator.Allocate(YOUR_MATRIX_NAME(string, which is
-     * helpful for debugging)); It can manage the memory of matrices
-     * automatically.
-     */
 
-    /*
-     *
-     *
-     *
-     *
-     *
-     *
-     * YOUR CODE HERE
-     *
-     *
-     *
-     *
-     *
-     *
-     */
+    if (i == 0) {
+      all_keys = matrix_memory_allocator.Allocate("all_keys");
+      all_values = matrix_memory_allocator.Allocate("all_values");
+      gpu_sim.Copy(keys[i], all_keys, kInGpuHbm);
+      gpu_sim.Copy(values[i], all_values, kInGpuHbm);
+    } else {
+      Matrix *next_keys = matrix_memory_allocator.Allocate("all_keys");
+      Matrix *next_values = matrix_memory_allocator.Allocate("all_values");
+      gpu_sim.Concat(all_keys, keys[i], next_keys, 0, kInGpuHbm);
+      gpu_sim.Concat(all_values, values[i], next_values, 0, kInGpuHbm);
+      gpu_sim.ReleaseMatrix(all_keys);
+      gpu_sim.ReleaseMatrix(all_values);
+      all_keys = next_keys;
+      all_values = next_values;
+    }
+
+    // Inputs are not needed again once they have been incorporated above.
+    gpu_sim.ReleaseMatrix(keys[i]);
+    gpu_sim.ReleaseMatrix(values[i]);
+
+    Matrix *work_keys = matrix_memory_allocator.Allocate("work_keys");
+    Matrix *work_values = matrix_memory_allocator.Allocate("work_values");
+    gpu_sim.Copy(all_keys, work_keys, kInGpuHbm);
+    gpu_sim.Copy(all_values, work_values, kInGpuHbm);
+    gpu_sim.MoveMatrixToSharedMem(current_query);
+    gpu_sim.MoveMatrixToSharedMem(work_keys);
+    gpu_sim.MoveMatrixToSharedMem(work_values);
+
+    // scores = Q K^T.  K is transposed in-place only on its temporary copy.
+    Matrix *scores = matrix_memory_allocator.Allocate("scores");
+    gpu_sim.Transpose(work_keys, kInSharedMemory);
+    gpu_sim.MatMul(current_query, work_keys, scores);
+    gpu_sim.ReleaseMatrix(current_query);
+    gpu_sim.ReleaseMatrix(work_keys);
+
+    Matrix *weights = matrix_memory_allocator.Allocate("weights");
+    gpu_sim.MatExp(scores, weights);
+    gpu_sim.ReleaseMatrix(scores);
+
+    // The simulator's Sum reduces an entire matrix, hence normalize one row
+    // at a time and immediately multiply it by V.
+    Matrix *answer = nullptr;
+    const size_t rows = i + 1;
+    for (size_t row = 0; row < rows; ++row) {
+      Matrix *weight_row = matrix_memory_allocator.Allocate("weight_row");
+      Matrix *row_sum = matrix_memory_allocator.Allocate("row_sum");
+      Matrix *normalized = matrix_memory_allocator.Allocate("normalized");
+      Matrix *answer_row = matrix_memory_allocator.Allocate("answer_row");
+      gpu_sim.GetRow(weights, row, weight_row, kInSharedMemory);
+      gpu_sim.Sum(weight_row, row_sum);
+      gpu_sim.MatDiv(weight_row, row_sum, normalized);
+      gpu_sim.MatMul(normalized, work_values, answer_row);
+      gpu_sim.ReleaseMatrix(weight_row);
+      gpu_sim.ReleaseMatrix(row_sum);
+      gpu_sim.ReleaseMatrix(normalized);
+
+      if (answer == nullptr) {
+        answer = answer_row;
+      } else {
+        Matrix *combined = matrix_memory_allocator.Allocate("answer");
+        gpu_sim.Concat(answer, answer_row, combined, 0, kInSharedMemory);
+        gpu_sim.ReleaseMatrix(answer);
+        gpu_sim.ReleaseMatrix(answer_row);
+        answer = combined;
+      }
+    }
+    gpu_sim.ReleaseMatrix(weights);
+    gpu_sim.ReleaseMatrix(work_values);
+    gpu_sim.MoveMatrixToGpuHbm(answer);
     gpu_sim.Run(false, &matrix_memory_allocator);
-    //rater.CommitAnswer(YOUR_ANSWER_MATRIX)(Commit after running the simulator.)
-    /*********************  End of your code *********************/
-  
-    /*
-     * If you want to print debug information, you can use:
-     * gpu_sim.Run(true, &matrix_memory_allocator);
-     * At the end of your calculation, you should commit the answer:
-     * rater.CommitAnswer(YOUR_ANSWER_MATRIX) in each iteration.
-     * Your answer matrix should be in GPU HBM.
-     * After the answer is committed, the answer matrix will be released
-     * automatically.
-     */
+    rater.CommitAnswer(*answer);
   }
 }
 
